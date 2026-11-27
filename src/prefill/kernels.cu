@@ -2088,6 +2088,19 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
     const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
     q[i] = qf[t * 24 * 512 + h * 512 + d];
 }
+// ab02: the fused Q/K/V projection output (rows of nq+nk+nv columns) back into the three separate buffers.  A pure
+// strided copy; every value is a byte-for-byte move, so the outputs match the three unfused projections exactly.
+__global__ void split_qkv_kernel(const float* __restrict__ y, float* __restrict__ qf, float* __restrict__ kc,
+                                 float* __restrict__ vc, int64_t T, int64_t nq, int64_t nk, int64_t nv) {
+    const int64_t N = nq + nk + nv;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, c = i - t * N;
+    const float v = y[i];
+    if (c < nq) qf[t * nq + c] = v;
+    else if (c < nq + nk) kc[t * nk + (c - nq)] = v;
+    else vc[t * nv + (c - nq - nk)] = v;
+}
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -2829,6 +2842,11 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
+}
+void split_qkv(const float* y, float* qf, float* kc, float* vc, int64_t T, int64_t nq, int64_t nk, void* stream) {
+    const int64_t N = nq + nk + 512;   // nv = 512 for the qwen3.8-flash-next attention (2 kv heads x 256)
+    split_qkv_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(y, qf, kc, vc, T, nq, nk, 512);
+    check("split_qkv");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
     gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,

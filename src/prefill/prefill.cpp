@@ -45,6 +45,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -148,6 +149,15 @@ inline bool stream_ahead_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PREFILL_STREAM_AHEAD");
         return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// ab02 (Basalt #555 idea 3): fuse the QSA attention input projections.  On by default; STRATA_NO_QKV_FUSE=1 restores
+// the three separate Q, K and V projections (the old path, the byte-identical reference for an A/B).
+inline bool qkv_fuse_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NO_QKV_FUSE");
+        return !(v != nullptr && v[0] == '1');
     }();
     return on;
 }
@@ -1052,6 +1062,11 @@ struct Prefill::Impl {
     uint16_t* y_h = nullptr;
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
+    // ab02: the fused Q/K/V projection (Basalt #555 idea 3).  qkvo holds the one GEMM's output [T, nq+nk+nv]; qkvw is
+    // the concatenated native attn weight (a separate cudaMalloc, freed with the arena via owned).  qkvw_bytes its size.
+    float* qkvo = nullptr;
+    void* qkvw = nullptr;
+    int64_t qkvw_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
@@ -1264,6 +1279,15 @@ void Prefill::release() {
 
 namespace {
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
+// ab02: with the fused Q/K/V projection on, the dequant scratch also holds the WHOLE concatenated attn weight in one
+// GEMM (13312 attn-output columns x 2560 hidden x FP16 = 34.08 M elements > the 32 M base), so the scratch grows and
+// the projections run as one cuBLAS product instead of the row-slice fallback.  STRATA_NO_QKV_FUSE=1 keeps the base.
+inline int64_t gemm_scratch_elems() {
+    static const int64_t v = qkv_fuse_enabled()
+                                 ? std::max<int64_t>(GEMM_SCRATCH, (13312ll * 2560) + (16ll << 10))
+                                 : GEMM_SCRATCH;
+    return v;
+}
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
@@ -1282,6 +1306,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
+    if (qkv_fuse_enabled()) a.take<float>(T * 13312, ok);   // ab02: the fused Q/K/V projection's single GEMM output
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
@@ -1589,10 +1614,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.spill = m.borrow_spill;
     o.owned = &m.owned;
     {
-        uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+        uint16_t* gs = o.take<uint16_t>((size_t) gemm_scratch_elems(), ok);
         void* ws = o.take<uint8_t>(GEMM_WS, ok);
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+        if (!m.gemm.init_external(stream, gs, gemm_scratch_elems(), ws, GEMM_WS, err)) return false;
         // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
         // image its GEMMs read, and set_act_f16 writes that device's symbol
         const core::OnDevice on_stage(m.device);
@@ -1660,6 +1685,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
+        if (qkv_fuse_enabled()) m.qkvo = b.take<float>(T * 13312, ok);   // ab02: fused Q/K/V single-GEMM output
         m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -1775,9 +1801,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
-    uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+    uint16_t* gs = o.take<uint16_t>((size_t) gemm_scratch_elems(), ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
+    if (ok) m.gemm.rebind(gs, gemm_scratch_elems(), ws, GEMM_WS);
     if (!ok || !carve((size_t) chunk, &o)) {
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -2429,7 +2455,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     Alloc o;
     o.count_only = true;
     if (owned_pages) o.granule = 2ull << 20;
-    o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+    o.take<uint16_t>((size_t) gemm_scratch_elems(), ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: emb, R, xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
@@ -3725,9 +3751,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    // ab02 (Basalt #555 idea 3): fuse the Q/K/V attention-input projections into one native GEMM by
+                    // concatenating their native GGUF blocks (same quant type, same hidden width -> valid [nq+nk+nv, K]
+                    // block matrix) into one device weight, running one product, and splitting the output back into
+                    // Qf/Kc/Vc with the pure copy split_qkv (byte-for-byte the same columns).  STRATA_NO_QKV_FUSE=1
+                    // keeps the three separate projections below (the byte-identical reference for an A/B).
+                    bool qkv_fused = false;
+                    if (qkv_fuse_enabled() && m.qkvo && wq->native_data && wk->native_data && wv->native_data &&
+                        wq->native_type == wk->native_type && wq->native_type == wv->native_type &&
+                        wq->ne0 == wk->ne0 && wq->ne0 == wv->ne0) {
+                        const int ntype = wq->native_type;
+                        const int64_t Kd = wq->ne0, nq = wq->ne1, nk = wk->ne1, nv = wv->ne1;
+                        uint64_t bq = 0, bk = 0, bv = 0, bN = 0;
+                        bool sz = true;
+                        try {
+                            bq = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) nq);
+                            bk = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) nk);
+                            bv = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) nv);
+                            bN = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) (nq + nk + nv));
+                        } catch (...) { sz = false; }
+                        if (sz && bq && bk && bv && bq + bk + bv == bN) {
+                            if (!m.qkvw) {
+                                void* a = nullptr;
+                                if (cudaMalloc(&a, (size_t) bN) == cudaSuccess) {
+                                    m.qkvw = a; m.qkvw_bytes = (int64_t) bN; m.owned.push_back(a);
+                                } else m.qkvw_bytes = 0;
+                            }
+                            if (m.qkvw && m.qkvw_bytes >= (int64_t) bN) {
+                                uint8_t* wbuf = (uint8_t*) m.qkvw;
+                                cudaMemcpyAsync(wbuf, wq->native_data, bq, cudaMemcpyDeviceToDevice, m.cs);
+                                cudaMemcpyAsync(wbuf + bq, wk->native_data, bk, cudaMemcpyDeviceToDevice, m.cs);
+                                cudaMemcpyAsync(wbuf + bq + bk, wv->native_data, bv, cudaMemcpyDeviceToDevice, m.cs);
+                                core::WeightRef fw;
+                                fw.native_data = m.qkvw; fw.native_type = ntype; fw.ne0 = Kd; fw.ne1 = nq + nk + nv;
+                                if (!native_proj(m.gemm, &fw, m.mixed_h, m.qkvo, T, v.name("attn_qkv.fused"), err))
+                                    return false;
+                                split_qkv(m.qkvo, m.Qf, m.Kc, m.Vc, T, nq, nk, m.cs);
+                                qkv_fused = true;
+                            }
+                        }
+                    }
+                    if (!qkv_fused) {
+                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    }
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
