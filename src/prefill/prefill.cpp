@@ -3770,7 +3770,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             bv = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) nv);
                             bN = (uint64_t) strata::kernels::native_mmvq_weight_bytes(ntype, (int) Kd, (int) (nq + nk + nv));
                         } catch (...) { sz = false; }
-                        if (sz && bq && bk && bv && bq + bk + bv == bN) {
+                        if (sz && bq && bk && bv && bq + bk + bv == bN && nq == 12288 && nk == 512 && nv == 512) {
                             if (!m.qkvw) {
                                 void* a = nullptr;
                                 if (cudaMalloc(&a, (size_t) bN) == cudaSuccess) {
