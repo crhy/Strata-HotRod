@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Start Qwen + OpenCode
+Comment=Launch Qwen3.8 Flash Next server, btop, nvtop, and OpenCode
+Exec=/home/rhy/.local/share/qwen-opencode-launcher/start-qwen-stack.sh
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true

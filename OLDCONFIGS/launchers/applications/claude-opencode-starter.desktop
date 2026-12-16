@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ClaudeOpenCodeStarter
+Comment=Launch Qwen3.8 Flash Next and OpenCode with context choice, memory checks and a memory watchdog
+Exec=/home/rhy/.local/bin/claude-opencode-starter
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;
+StartupNotify=true

@@ -1,0 +1,206 @@
+#!/bin/bash
+# Spaced Linux / Devuan launcher for Qwen3.8 Flash Next + OpenCode + btop + nvtop.
+# No systemd required.
+set -euo pipefail
+
+MODEL_DIR="/media/rhy/data/Models/Qwen38-Flash-Next"
+MODEL="$MODEL_DIR/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
+OPENCODE_CONFIG="$HOME/.config/opencode/opencode.json"
+VOXA_DIR="$HOME/voxa"
+PORT="8080"
+LOG_DIR="$HOME/.local/state/qwen38-flash"
+LOG_FILE="$LOG_DIR/llama-server.log"
+
+CTX="16384"
+CPU_MOE="36"
+BATCH="128"
+UBATCH="64"
+THREADS="8"
+
+mkdir -p "$LOG_DIR"
+
+die() {
+    printf '\nERROR: %s\n' "$*" >&2
+    printf 'Press Enter to close...'
+    read -r _x || true
+    exit 1
+}
+
+# GUI-launched .desktop files often get a much smaller PATH than interactive shells.
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:${PATH:-}"
+
+find_opencode() {
+    local p
+    if command -v opencode >/dev/null 2>&1; then
+        command -v opencode
+        return 0
+    fi
+
+    for p in \
+        "$HOME/.local/bin/opencode" \
+        "$HOME/.opencode/bin/opencode" \
+        "$HOME/.bun/bin/opencode" \
+        "$HOME/.npm-global/bin/opencode" \
+        "/usr/local/bin/opencode" \
+        "/usr/bin/opencode"
+    do
+        if [ -x "$p" ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+
+    # Final fallback: ask the user's interactive bash login shell.
+    p="$(bash -lic 'command -v opencode 2>/dev/null' 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$p" ] && [ -x "$p" ]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    return 1
+}
+
+OPENCODE_BIN="$(find_opencode || true)"
+[ -n "$OPENCODE_BIN" ] || die "OpenCode could not be found. Run 'command -v opencode' in a normal terminal and tell me the result."
+
+command -v python3 >/dev/null 2>&1 || die "python3 is required."
+command -v curl >/dev/null 2>&1 || die "curl is required."
+[ -x "$LLAMA_SERVER" ] || die "llama-server not found at $LLAMA_SERVER"
+[ -f "$MODEL" ] || die "Model not found at $MODEL"
+[ -d "$VOXA_DIR" ] || die "Voxa repo not found at $VOXA_DIR"
+[ -f "$OPENCODE_CONFIG" ] || die "OpenCode config not found at $OPENCODE_CONFIG"
+mountpoint -q /media/rhy/data || die "/media/rhy/data is not mounted."
+
+SWAP_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+if [ "${SWAP_KB:-0}" -lt 7000000 ]; then
+    printf 'WARNING: Less than ~8 GiB swap is active. Current SwapTotal: %s kB\n\n' "${SWAP_KB:-0}"
+fi
+
+BACKUP="$OPENCODE_CONFIG.backup-$(date +%Y%m%d-%H%M%S)"
+cp "$OPENCODE_CONFIG" "$BACKUP"
+
+python3 - "$OPENCODE_CONFIG" <<'PY'
+import json, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+cfg = json.loads(p.read_text())
+
+provider = cfg.setdefault("provider", {})
+flash = provider.setdefault("qwen38-flash", {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "Qwen3.8 Flash Next Local llama.cpp",
+    "options": {"baseURL": "http://127.0.0.1:8080/v1", "timeout": False},
+    "models": {}
+})
+flash["npm"] = "@ai-sdk/openai-compatible"
+flash["name"] = "Qwen3.8 Flash Next Local llama.cpp"
+flash.setdefault("options", {})["baseURL"] = "http://127.0.0.1:8080/v1"
+flash["options"]["timeout"] = False
+
+model = flash.setdefault("models", {}).setdefault("qwen38-flash-next", {})
+model["name"] = "Qwen3.8 Flash Next 177B Q2_0 16K"
+model["limit"] = {"context": 16384, "input": 15360, "output": 1024}
+
+cfg["model"] = "qwen38-flash/qwen38-flash-next"
+cfg["compaction"] = {
+    "auto": True,
+    "prune": True,
+    "reserved": 1024,
+    "tail_turns": 1,
+    "preserve_recent_tokens": 1024
+}
+
+if isinstance(cfg.get("mcp"), dict) and isinstance(cfg["mcp"].get("kdenlive"), dict):
+    cfg["mcp"]["kdenlive"]["enabled"] = False
+
+p.write_text(json.dumps(cfg, indent=2) + "\n")
+PY
+
+printf 'OpenCode found at: %s\n' "$OPENCODE_BIN"
+printf 'OpenCode config tuned for 16K context.\n'
+printf 'Backup saved to: %s\n\n' "$BACKUP"
+
+if command -v mate-terminal >/dev/null 2>&1; then
+    TERM_KIND="mate"
+elif command -v xfce4-terminal >/dev/null 2>&1; then
+    TERM_KIND="xfce"
+elif command -v gnome-terminal >/dev/null 2>&1; then
+    TERM_KIND="gnome"
+elif command -v xterm >/dev/null 2>&1; then
+    TERM_KIND="xterm"
+else
+    die "No supported terminal emulator found."
+fi
+
+open_term() {
+    local title="$1"
+    local cmd="$2"
+    case "$TERM_KIND" in
+        mate)
+            mate-terminal --title="$title" -- bash -lc "$cmd; printf '\n[$title exited] Press Enter to close... '; read -r _x" &
+            ;;
+        xfce)
+            xfce4-terminal --title="$title" --command="bash -lc '$cmd; printf \"\n[$title exited] Press Enter to close... \"; read -r _x'" &
+            ;;
+        gnome)
+            gnome-terminal --title="$title" -- bash -lc "$cmd; printf '\n[$title exited] Press Enter to close... '; read -r _x" &
+            ;;
+        xterm)
+            xterm -T "$title" -e bash -lc "$cmd; printf '\n[$title exited] Press Enter to close... '; read -r _x" &
+            ;;
+    esac
+}
+
+OLD_PIDS="$(pgrep -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" || true)"
+if [ -n "$OLD_PIDS" ]; then
+    printf 'Stopping previous Qwen llama-server: %s\n' "$OLD_PIDS"
+    kill $OLD_PIDS 2>/dev/null || true
+    sleep 2
+fi
+
+SERVER_CMD="cd '$MODEL_DIR' && exec '$LLAMA_SERVER' \
+-m '$MODEL' \
+--alias qwen38-flash-next \
+--host 127.0.0.1 \
+--port $PORT \
+--load-mode none \
+--lazy-mode on \
+-ngl 99 \
+--n-cpu-moe $CPU_MOE \
+-c $CTX \
+-np 1 \
+-fa on \
+-ctk q8_0 \
+-ctv q8_0 \
+-b $BATCH \
+-ub $UBATCH \
+-t $THREADS \
+--jinja 2>&1 | tee '$LOG_FILE'"
+
+open_term "Qwen3.8 Flash Next Server - 16K" "$SERVER_CMD"
+sleep 2
+
+command -v btop >/dev/null 2>&1 && open_term "btop - System Monitor" "exec btop" || printf 'WARNING: btop not found.\n'
+command -v nvtop >/dev/null 2>&1 && open_term "nvtop - NVIDIA Monitor" "exec nvtop" || printf 'WARNING: nvtop not found.\n'
+
+printf 'Waiting for llama-server on port %s...\n' "$PORT"
+i=0
+while [ "$i" -lt 180 ]; do
+    if curl -fsS "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+        printf 'Qwen server is ready.\n'
+        break
+    fi
+    i=$((i + 1))
+    sleep 2
+done
+
+if [ "$i" -ge 180 ]; then
+    printf 'WARNING: server did not report ready within 6 minutes. Opening OpenCode anyway.\n'
+fi
+
+open_term "OpenCode - Voxa - Qwen3.8 Flash Next" "cd '$VOXA_DIR' && exec '$OPENCODE_BIN'"
+
+printf '\nStarted Qwen, btop, nvtop, and OpenCode.\n'
+printf 'Model API: http://127.0.0.1:%s/v1\n' "$PORT"
+printf 'Server log: %s\n' "$LOG_FILE"

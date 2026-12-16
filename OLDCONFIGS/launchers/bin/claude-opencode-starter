@@ -1,0 +1,338 @@
+#!/bin/bash
+# ClaudeOpenCodeStarter: launches Qwen3.8 Flash Next on llama.cpp, then
+# OpenCode, btop, nvtop and a memory watchdog. Spaced Linux / Devuan, no systemd.
+#
+# Usage: claude-opencode-starter [--ctx 16384|32768|49152|65536] [--cpu-moe N] [--project DIR] [--no-dialog]
+set -euo pipefail
+
+MODEL_MOUNT="/media/rhy/data"
+MODEL_DIR="$MODEL_MOUNT/Models/Qwen38-Flash-Next"
+MODEL="$MODEL_DIR/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf"
+MODEL_ALIAS="qwen38-flash-next"
+LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
+OPENCODE_CONFIG="$HOME/.config/opencode/opencode.json"
+APP_DIR="$HOME/.local/share/claude-opencode-starter"
+STATE_DIR="$HOME/.local/state/claude-opencode-starter"
+CONF_DIR="$HOME/.config/claude-opencode-starter"
+LOG_FILE="$STATE_DIR/llama-server.log"
+WATCHDOG_LOG="$STATE_DIR/memory-watchdog.log"
+RUN_DIR="$STATE_DIR/run"
+PORT="8080"
+
+CTX="32768"
+# Expert layers kept on the CPU (of 48; each is ~675 MiB). Lower puts more on the
+# GPU. Chosen per context size below unless --cpu-moe is given.
+CPU_MOE=""
+BATCH="256"
+UBATCH="128"
+THREADS="8"
+PROJECT_DIR=""
+USE_DIALOG=1
+
+# Minimum free memory to start with (MiB).
+MIN_RAM_PLUS_SWAP=6144
+MIN_VRAM=14336
+
+mkdir -p "$STATE_DIR" "$CONF_DIR" "$RUN_DIR"
+
+die() {
+    printf '\nERROR: %s\n' "$*" >&2
+    if [ "$USE_DIALOG" = 1 ] && command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="ClaudeOpenCodeStarter" --text="$*" 2>/dev/null || true
+    fi
+    printf 'Press Enter to close...'
+    read -r _x || true
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ctx) CTX="$2"; shift 2 ;;
+        --cpu-moe) CPU_MOE="$2"; shift 2 ;;
+        --project) PROJECT_DIR="$2"; shift 2 ;;
+        --no-dialog) USE_DIALOG=0; shift ;;
+        *) die "Unknown option: $1" ;;
+    esac
+done
+command -v zenity >/dev/null 2>&1 || USE_DIALOG=0
+
+# GUI-launched .desktop files often get a much smaller PATH than interactive shells.
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:${PATH:-}"
+
+find_opencode() {
+    local p
+    if command -v opencode >/dev/null 2>&1; then command -v opencode; return 0; fi
+    for p in "$HOME/.local/bin/opencode" "$HOME/.opencode/bin/opencode" "$HOME/.bun/bin/opencode" \
+             "$HOME/.npm-global/bin/opencode" /usr/local/bin/opencode /usr/bin/opencode; do
+        if [ -x "$p" ]; then printf '%s\n' "$p"; return 0; fi
+    done
+    p="$(bash -lic 'command -v opencode 2>/dev/null' 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$p" ] && [ -x "$p" ]; then printf '%s\n' "$p"; return 0; fi
+    return 1
+}
+
+# ---- Preflight -------------------------------------------------------------
+# The mount is checked before the model so an unmounted disk isn't reported
+# as a missing model.
+mountpoint -q "$MODEL_MOUNT" || die "$MODEL_MOUNT is not mounted."
+[ -f "$MODEL" ] || die "Model not found at $MODEL"
+[ -x "$LLAMA_SERVER" ] || die "llama-server not found at $LLAMA_SERVER"
+[ -f "$OPENCODE_CONFIG" ] || die "OpenCode config not found at $OPENCODE_CONFIG"
+command -v python3 >/dev/null 2>&1 || die "python3 is required."
+command -v curl >/dev/null 2>&1 || die "curl is required."
+OPENCODE_BIN="$(find_opencode || true)"
+[ -n "$OPENCODE_BIN" ] || die "OpenCode could not be found. Run 'command -v opencode' in a normal terminal."
+
+# ---- Choices: project folder and context size ------------------------------
+LAST_PROJECT_FILE="$CONF_DIR/last-project"
+LAST_CTX_FILE="$CONF_DIR/last-ctx"
+[ -n "$PROJECT_DIR" ] || PROJECT_DIR="$(cat "$LAST_PROJECT_FILE" 2>/dev/null || echo "$HOME/voxa")"
+
+if [ "$USE_DIALOG" = 1 ]; then
+    last_ctx="$(cat "$LAST_CTX_FILE" 2>/dev/null || echo 32768)"
+    case "$last_ctx" in 16384|32768|49152|65536) ;; *) last_ctx=32768 ;; esac
+    pick() { [ "$1" = "$last_ctx" ] && echo TRUE || echo FALSE; }
+    CTX="$(zenity --list --radiolist --title="ClaudeOpenCodeStarter" \
+        --text="Context size for Qwen3.8 Flash Next.\nOpenCode's own prompt and tools take ~10K of it.\nEach extra 16K costs only ~210 MB of VRAM." \
+        --column="" --column="Tokens" --column="Notes" \
+        "$(pick 16384)" 16384 "Minimal; compacts often" \
+        "$(pick 32768)" 32768 "Default" \
+        "$(pick 49152)" 49152 "Longer sessions; slower prompts" \
+        "$(pick 65536)" 65536 "Fewest compactions; slowest summaries" \
+        --height=300 --width=480 2>/dev/null)" || exit 0
+
+    picked="$(zenity --file-selection --directory --title="Project folder for OpenCode" \
+        --filename="$PROJECT_DIR/" 2>/dev/null)" || exit 0
+    PROJECT_DIR="$picked"
+fi
+
+case "$CTX" in ''|*[!0-9]*) die "Context size must be a number, got '$CTX'." ;; esac
+# Only 12 of 48 layers use full attention (2 KV heads x 256 dims), so the q8_0
+# KV cache costs ~13 KB per token: ~420 MB at 32K, ~850 MB at 64K. 34 CPU layers
+# fills about 14.2 GB of the 16 GB card at 32K (measured) and ~14.4 GB at 64K;
+# above that, keep one more layer (~675 MB) on the CPU.
+#
+# --cache-ram 1024 --ctx-checkpoints 8: llama-server's default prompt cache (8 GB) and 32
+# context checkpoints grew its private memory to 8.5 GB, squeezing the page cache that
+# holds the model's CPU-side weights; prompt reading fell from 139 to 16 tokens/s.
+#
+# The model is memory-mapped (--load-mode mmap). With --load-mode none the
+# ~23 GB of CPU-side expert weights were copied into anonymous RAM, which can
+# only be swapped; when swap filled, the OOM killer took llama-server down.
+# Memory-mapped weights are file-backed, so under pressure the kernel drops
+# them and re-reads from the SSD instead. (--lazy-mode also requires mmap.)
+if [ -z "$CPU_MOE" ]; then
+    if [ "$CTX" -gt 65536 ]; then CPU_MOE=35; else CPU_MOE=34; fi
+fi
+case "$CPU_MOE" in ''|*[!0-9]*) die "--cpu-moe must be a number, got '$CPU_MOE'." ;; esac
+[ -d "$PROJECT_DIR" ] || die "Project folder not found: $PROJECT_DIR"
+printf '%s\n' "$PROJECT_DIR" > "$LAST_PROJECT_FILE"
+printf '%s\n' "$CTX" > "$LAST_CTX_FILE"
+
+# ---- Stop any previous server and wait for its memory to be released -------
+OLD_PIDS="$(pgrep -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" || true)"
+if [ -n "$OLD_PIDS" ]; then
+    printf 'Stopping previous Qwen llama-server: %s\n' "$OLD_PIDS"
+    kill $OLD_PIDS 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        pgrep -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" >/dev/null || break
+        sleep 0.5
+    done
+    if pgrep -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" >/dev/null; then
+        printf 'Server did not stop within 15s; forcing it.\n'
+        pkill -9 -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" || true
+        sleep 1
+    fi
+fi
+if curl -fsS -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    die "Something else is already serving on port $PORT."
+fi
+
+# ---- Memory preflight -------------------------------------------------------
+avail=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+swapf=$(awk '/^SwapFree:/ {print int($2/1024)}' /proc/meminfo)
+printf 'Memory: %s MiB RAM available, %s MiB swap free.\n' "$avail" "$swapf"
+if [ $((avail + swapf)) -lt "$MIN_RAM_PLUS_SWAP" ]; then
+    printf 'WARNING: less than %s MiB of RAM + swap is free; the model may be OOM-killed.\n' "$MIN_RAM_PLUS_SWAP"
+    printf '         Closing browser tabs or other apps first will help.\n'
+fi
+if command -v nvidia-smi >/dev/null 2>&1; then
+    vfree=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n 1 | tr -d ' ')
+    printf 'VRAM: %s MiB free.\n' "$vfree"
+    if [ "$vfree" -lt "$MIN_VRAM" ]; then
+        printf 'WARNING: under %s MiB VRAM free. Other GPU users:\n' "$MIN_VRAM"
+        nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader | sed 's/^/  /'
+    fi
+fi
+echo
+
+# ---- OpenCode config ----------------------------------------------------------
+# OpenCode only checks for compaction between steps, so one step's tool output
+# can overshoot the limit; SAFETY_TOKENS absorbs that (tool output is also
+# capped below). Every request also carries ~10K tokens of OpenCode's own
+# system prompt and tool definitions, so compaction must not trigger anywhere
+# near that, or it compacts after every step and never gets any work done.
+# Qwen reasons at length before it writes anything, and both count as output: at
+# 2048 it ran out mid-plan and the step ended with nothing written. Scale output
+# with context (16K: 2048, 32K: 4096, 64K: 8192).
+OUTPUT_TOKENS=$((CTX / 8))
+[ "$OUTPUT_TOKENS" -gt 8192 ] && OUTPUT_TOKENS=8192
+SAFETY_TOKENS=$((CTX / 8))
+RESERVED_TOKENS=2048
+INPUT_TOKENS=$((CTX - OUTPUT_TOKENS - SAFETY_TOKENS))
+if [ $((INPUT_TOKENS - RESERVED_TOKENS)) -lt 16000 ]; then
+    printf 'WARNING: only %s tokens before compaction; OpenCode needs ~10K of that for itself.\n' \
+        "$((INPUT_TOKENS - RESERVED_TOKENS))"
+fi
+
+python3 - "$OPENCODE_CONFIG" "$CTX" "$INPUT_TOKENS" "$OUTPUT_TOKENS" "$PORT" "$MODEL_ALIAS" "$RESERVED_TOKENS" <<'PY'
+import json, shutil, sys, time
+from pathlib import Path
+
+p = Path(sys.argv[1])
+ctx, inp, out, port, alias = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
+reserved = int(sys.argv[7])
+original = p.read_text()
+cfg = json.loads(original)
+
+provider = cfg.setdefault("provider", {})
+flash = provider.setdefault("qwen38-flash", {})
+flash["npm"] = "@ai-sdk/openai-compatible"
+flash["name"] = "Qwen3.8 Flash Next Local llama.cpp"
+flash.setdefault("options", {})["baseURL"] = f"http://127.0.0.1:{port}/v1"
+flash["options"]["timeout"] = False
+
+model = flash.setdefault("models", {}).setdefault(alias, {})
+model["name"] = f"Qwen3.8 Flash Next Coder IQ1_M {ctx // 1024}K"
+model["limit"] = {"context": ctx, "input": inp, "output": out}
+
+cfg["model"] = f"qwen38-flash/{alias}"
+cfg["compaction"] = {
+    "auto": True,
+    "prune": True,
+    "reserved": reserved,
+    "tail_turns": 1,
+    "preserve_recent_tokens": 1024,
+}
+
+# A single large file read or command output could otherwise fill most of the
+# context in one step (32 KB is ~8K tokens).
+cfg["tool_output"] = {"max_lines": 500, "max_bytes": 16384}
+
+if isinstance(cfg.get("mcp"), dict) and isinstance(cfg["mcp"].get("kdenlive"), dict):
+    cfg["mcp"]["kdenlive"]["enabled"] = False
+
+new = json.dumps(cfg, indent=2) + "\n"
+if new != original:
+    # Back up only when something actually changes, and keep the last five.
+    backup = p.with_name(p.name + ".backup-" + time.strftime("%Y%m%d-%H%M%S"))
+    shutil.copy2(p, backup)
+    p.write_text(new)
+    backups = sorted(p.parent.glob(p.name + ".backup-*"))
+    for old in backups[:-5]:
+        old.unlink()
+    print(f"OpenCode config updated for {ctx} context (backup: {backup.name}).")
+else:
+    print(f"OpenCode config already set for {ctx} context.")
+PY
+printf 'OpenCode limits: context %s, input %s, output %s.\n' "$CTX" "$INPUT_TOKENS" "$OUTPUT_TOKENS"
+printf 'Expert layers on CPU: %s of 48 (%s on GPU).\n\n' "$CPU_MOE" "$((48 - CPU_MOE))"
+
+# ---- Terminals ------------------------------------------------------------------
+if   command -v mate-terminal  >/dev/null 2>&1; then TERM_KIND="mate"
+elif command -v xfce4-terminal >/dev/null 2>&1; then TERM_KIND="xfce"
+elif command -v gnome-terminal >/dev/null 2>&1; then TERM_KIND="gnome"
+elif command -v xterm          >/dev/null 2>&1; then TERM_KIND="xterm"
+else die "No supported terminal emulator found."; fi
+
+# Each window runs a small generated script, so commands never need to be
+# re-quoted for a particular terminal's command-line syntax. Windows are started
+# with setsid so closing this launcher's own terminal can't take a window that
+# is still starting down with it.
+open_term() {
+    local title="$1" body="$2" name script
+    name="$(printf '%s' "$title" | tr -c 'A-Za-z0-9' '_')"
+    script="$RUN_DIR/$name.sh"
+    {
+        printf '#!/bin/bash\n'
+        printf '%s\n' "$body"
+        printf 'printf "\\n[%%s exited] Press Enter to close... " %q\n' "$title"
+        printf 'read -r _x\n'
+    } > "$script"
+    chmod +x "$script"
+    case "$TERM_KIND" in
+        mate)  setsid -f mate-terminal --title="$title" -- "$script" ;;
+        xfce)  setsid -f xfce4-terminal --title="$title" --command="$script" ;;
+        gnome) setsid -f gnome-terminal --title="$title" -- "$script" ;;
+        xterm) setsid -f xterm -T "$title" -e "$script" ;;
+    esac
+}
+
+# Keep the previous log so a crash can still be read after relaunching.
+[ -f "$LOG_FILE" ] && mv -f "$LOG_FILE" "$LOG_FILE.1"
+: > "$LOG_FILE"
+
+SERVER_TITLE="Qwen3.8 Flash Next Server - $((CTX / 1024))K"
+open_term "$SERVER_TITLE" "cd $(printf %q "$MODEL_DIR") && $(printf %q "$LLAMA_SERVER") \\
+  -m $(printf %q "$MODEL") --alias $MODEL_ALIAS --host 127.0.0.1 --port $PORT \\
+  --load-mode mmap --lazy-mode on -ngl 99 --n-cpu-moe $CPU_MOE -c $CTX -np 1 -fa on \\
+  -ctk q8_0 -ctv q8_0 -b $BATCH -ub $UBATCH -t $THREADS --jinja \\
+  --cache-ram 1024 --ctx-checkpoints 8 2>&1 | tee -a $(printf %q "$LOG_FILE")"
+
+command -v btop  >/dev/null 2>&1 && open_term "btop - System Monitor"  "btop"  || printf 'WARNING: btop not found.\n'
+command -v nvtop >/dev/null 2>&1 && open_term "nvtop - NVIDIA Monitor" "nvtop" || printf 'WARNING: nvtop not found.\n'
+
+# ---- Wait for the server, failing fast if it dies ---------------------------------
+printf 'Waiting for llama-server on port %s...\n' "$PORT"
+SERVER_PID=""
+ready=0
+for i in $(seq 1 360); do
+    [ -n "$SERVER_PID" ] || SERVER_PID="$(pgrep -f "$LLAMA_SERVER.*Qwen3.8-Flash-Next" | head -n 1 || true)"
+    if curl -fsS -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    if [ "$i" -gt 10 ] && [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        printf '\nllama-server exited during loading. Last log lines:\n'
+        tail -n 20 "$LOG_FILE"
+        die "llama-server exited during loading. See $LOG_FILE"
+    fi
+    if [ "$i" -gt 10 ] && [ -z "$SERVER_PID" ]; then
+        tail -n 20 "$LOG_FILE"
+        die "llama-server did not start. See $LOG_FILE"
+    fi
+    [ $((i % 15)) -eq 0 ] && printf '  still loading (%ss)...\n' "$((i * 2))"
+    sleep 2
+done
+[ "$ready" = 1 ] || die "llama-server did not become ready within 12 minutes. See $LOG_FILE"
+
+n_ctx="$(curl -fsS -m 5 "http://127.0.0.1:$PORT/props" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["default_generation_settings"]["n_ctx"])' 2>/dev/null || echo "?")"
+printf 'Qwen server is ready (n_ctx %s).\n' "$n_ctx"
+if [ "$n_ctx" != "?" ] && [ "$n_ctx" -lt "$CTX" ]; then
+    printf 'WARNING: server context %s is smaller than the %s requested.\n' "$n_ctx" "$CTX"
+fi
+
+# ---- Memory watchdog (stops itself when the server exits) ----------------------
+nohup "$APP_DIR/memory-watchdog" "$SERVER_PID" "$WATCHDOG_LOG" >/dev/null 2>&1 &
+
+# ---- OpenCode: offer to free the model's memory when it closes -------------------
+open_term "OpenCode - $(basename "$PROJECT_DIR") - Qwen3.8 Flash Next" "cd $(printf %q "$PROJECT_DIR") && $(printf %q "$OPENCODE_BIN")
+if pgrep -f $(printf %q "$LLAMA_SERVER.*Qwen3.8-Flash-Next") >/dev/null && command -v zenity >/dev/null 2>&1 && \\
+   zenity --question --title=ClaudeOpenCodeStarter --text='OpenCode closed. Stop the Qwen server to free its memory?' 2>/dev/null; then
+    pkill -f $(printf %q "$LLAMA_SERVER.*Qwen3.8-Flash-Next")
+fi"
+
+# Don't exit (closing this terminal) until OpenCode's window is really up.
+printf 'Waiting for OpenCode to open...\n'
+for _ in $(seq 1 40); do
+    pgrep -x opencode >/dev/null && break
+    sleep 0.5
+done
+pgrep -x opencode >/dev/null || printf 'WARNING: OpenCode did not appear within 20s; check its window.\n'
+
+printf '\nStarted Qwen (%s context), btop, nvtop, OpenCode and the memory watchdog.\n' "$CTX"
+printf 'Project:      %s\n' "$PROJECT_DIR"
+printf 'Model API:    http://127.0.0.1:%s/v1\n' "$PORT"
+printf 'Server log:   %s\n' "$LOG_FILE"
+printf 'Watchdog log: %s\n' "$WATCHDOG_LOG"

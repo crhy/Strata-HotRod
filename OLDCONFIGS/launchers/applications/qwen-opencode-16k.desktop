@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Qwen + OpenCode 16K
+Comment=Launch Qwen3.8 Flash Next, OpenCode, btop and nvtop
+Exec=/home/rhy/.local/bin/start-qwen-opencode-16k
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;Utility;
+StartupNotify=true

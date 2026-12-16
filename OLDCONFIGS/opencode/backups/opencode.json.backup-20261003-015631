@@ -1,0 +1,88 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "qwen38-flash/qwen38-flash-next",
+  "disabled_providers": [
+    "ollama"
+  ],
+  "provider": {
+    "qwen38-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3.8 Local Ollama",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "timeout": false
+      },
+      "models": {
+        "qwen38-opencode-text": {
+          "name": "Qwen3.8 27B UD-Q3_K_XL 64K",
+          "limit": {
+            "context": 65536,
+            "input": 57344,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "qwen38-flash": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3.8 Flash Next Local llama.cpp",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "timeout": false
+      },
+      "models": {
+        "qwen38-flash-next": {
+          "name": "Qwen3.8 Flash Next 177B Q2_0 64K",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "kdenlive": {
+      "type": "local",
+      "command": [
+        "/home/rhy/.local/bin/uv",
+        "run",
+        "kdenlive-mcp"
+      ],
+      "cwd": "/home/rhy/kdenlive-mcp-server",
+      "enabled": false
+    }
+  },
+  "compaction": {
+    "auto": true,
+    "prune": true,
+    "reserved": 2048,
+    "tail_turns": 1,
+    "preserve_recent_tokens": 1024
+  },
+  "tool_output": {
+    "max_lines": 500,
+    "max_bytes": 16384
+  },
+  "agent": {},
+  "mode": {},
+  "plugin": [],
+  "command": {},
+  "username": "rhy",
+  "permission": {
+    "external_directory": {
+      "*": "ask",
+      "/Voxa/*": "allow",
+      "/home/rhy/voxa-tasks-for-opencode.md": "allow",
+      "/home/rhy/voxa-spec/*": "allow",
+      "/home/rhy/voxa-tasks-*.md": "allow",
+      "/home/rhy/.config/voxa/*": "allow",
+      "/home/rhy/.var/app/io.github.crhy.voxa/*": "allow",
+      "/tmp/*": "allow"
+    }
+  },
+  "instructions": [
+    "/Voxa/.voxa-spec/agent-rules.md"
+  ]
+}

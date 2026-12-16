@@ -1,0 +1,126 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "strata/qwen3.8-flash-next-iq3_s",
+  "disabled_providers": [
+    "ollama"
+  ],
+  "provider": {
+    "qwen38-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3.8 Local Ollama",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "timeout": false
+      },
+      "models": {
+        "qwen38-opencode-text": {
+          "name": "Qwen3.8 27B UD-Q3_K_XL 64K",
+          "limit": {
+            "context": 65536,
+            "input": 57344,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "qwen38-flash": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3.8 Flash Next Local llama.cpp",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "timeout": false
+      },
+      "models": {
+        "qwen38-flash-next": {
+          "name": "Qwen3.8 Flash Next 177B Q2_0 64K",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "strata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen3.8 Flash Next Local Strata",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "timeout": false
+      },
+      "models": {
+        "qwen3.8-flash-next-q2_0": {
+          "name": "Qwen3.8 Flash Next Q2_0 Strata 64K",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 8192
+          }
+        },
+        "qwen3.8-flash-next-coder-iq1_m": {
+          "name": "qwen3.8-flash-next-coder-iq1_m (Strata) 64K",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 8192
+          }
+        },
+        "qwen3.8-flash-next-iq3_s": {
+          "name": "qwen3.8-flash-next-iq3_s (Strata) 256K",
+          "limit": {
+            "context": 262144,
+            "input": 229376,
+            "output": 16384
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "kdenlive": {
+      "type": "local",
+      "command": [
+        "/home/rhy/.local/bin/uv",
+        "run",
+        "kdenlive-mcp"
+      ],
+      "cwd": "/home/rhy/kdenlive-mcp-server",
+      "enabled": false
+    }
+  },
+  "compaction": {
+    "auto": true,
+    "prune": true,
+    "reserved": 2048,
+    "tail_turns": 1,
+    "preserve_recent_tokens": 1024
+  },
+  "tool_output": {
+    "max_lines": 500,
+    "max_bytes": 16384
+  },
+  "agent": {},
+  "mode": {},
+  "plugin": [],
+  "command": {},
+  "username": "rhy",
+  "permission": {
+    "external_directory": {
+      "*": "ask",
+      "/Voxa/*": "allow",
+      "/home/rhy/voxa-tasks-for-opencode.md": "allow",
+      "/home/rhy/voxa-spec/*": "allow",
+      "/home/rhy/voxa-tasks-*.md": "allow",
+      "/home/rhy/.config/voxa/*": "allow",
+      "/home/rhy/.var/app/io.github.crhy.voxa/*": "allow",
+      "/tmp/*": "allow",
+      "/home/rhy/voxa-characters/*": "allow",
+      "/home/rhy/voxa-characters/**": "allow",
+      "/home/rhy/.local/share/voxa/*": "allow",
+      "/home/rhy/.local/share/voxa/**": "allow"
+    }
+  },
+  "instructions": [
+    "/Voxa/.voxa-spec/agent-rules.md"
+  ]
+}
